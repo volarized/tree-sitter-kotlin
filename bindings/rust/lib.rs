@@ -526,4 +526,104 @@ mod tests {
         }
         assert!(compared * 2 > edits_made, "{compared} of {edits_made} edits left a valid parse to compare");
     }
+
+    /// Parses `text` with a deadline, so that a parse which does not return fails the test instead of hanging it. The
+    /// parses below take milliseconds in a release build and well under a second in a debug build.
+    fn parse_before_deadline(text: &str) -> tree_sitter::Tree {
+        let mut parser = kotlin_parser();
+        parser.set_timeout_micros(30_000_000);
+        parser
+            .parse(text, None)
+            .unwrap_or_else(|| panic!("a parse of {} bytes did not finish in 30 seconds: {text:?}", text.len()))
+    }
+
+    /// Every node of `kind` in the tree, with whether it is inside an `ERROR` node.
+    fn nodes_of_kind<'tree>(tree: &'tree tree_sitter::Tree, kind: &str) -> Vec<(tree_sitter::Node<'tree>, bool)> {
+        fn walk<'tree>(
+            node: tree_sitter::Node<'tree>,
+            kind: &str,
+            inside_error: bool,
+            found: &mut Vec<(tree_sitter::Node<'tree>, bool)>,
+        ) {
+            if node.kind() == kind {
+                found.push((node, inside_error));
+            }
+            let inside_error = inside_error || node.is_error();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                walk(child, kind, inside_error, found);
+            }
+        }
+        let mut found = Vec::new();
+        walk(tree.root_node(), kind, false, &mut found);
+        found
+    }
+
+    fn outside_error(tree: &tree_sitter::Tree, kind: &str) -> usize {
+        nodes_of_kind(tree, kind).iter().filter(|(_, inside_error)| !inside_error).count()
+    }
+
+    /// A stray `$` between two statements of a lambda, with names after it that start with a keyword and end in a decimal
+    /// digit above ASCII (U+0663, U+0967, U+1D7CE, U+FF11 and U+0661), took 15 to 100 seconds to parse and built a tree of
+    /// hundreds of thousands of nodes. In error recovery every symbol is valid, so the scanner read the rest of the 225
+    /// bytes as raw-string text and returned it as one `_semi`. That `_semi` is not valid where the `$` is, a missing name
+    /// makes it valid, and the zero-width `_semi` of the normal scan led back to the state the name was inserted in:
+    /// recovery inserted one missing name after another.
+    #[test]
+    fn error_recovery_does_not_turn_the_rest_of_the_file_into_one_token() {
+        let source = "{x\na\n$ s\u{663}(a)\n  by\u{967}(a)\n(a)\n  where\u{1d7ce}(a)\n  constructor\u{967}(a)\n  instanceof\u{ff11}(a)\n  g(a)\n}\n\nclass C {\n  val p = a val\u{661} b\n}\n\nfun g(x: Int) = when (x) {\n  in\u{661} -> 1\n  else -> 2\n}\n\nfun h() = when {\n  !is\u{967} -> 1\n  else -> 2\n}\n";
+        assert_eq!(source.len(), 225);
+        let tree = parse_before_deadline(source);
+        let sexp = tree.root_node().to_sexp();
+        // The `$` is the one thing the parser cannot use: one ERROR, no name inserted, a tree of the size of the text.
+        assert_eq!(nodes_of_kind(&tree, "ERROR").len(), 1, "{sexp}");
+        assert!(sexp.len() < 2_000, "{sexp}");
+        assert!(!sexp.contains("MISSING"), "{sexp}");
+        // The calls after it, the class and both functions are read as they are written.
+        assert_eq!(nodes_of_kind(&tree, "call_expression").len(), 6, "{sexp}");
+        assert_eq!(outside_error(&tree, "class_declaration"), 1, "{sexp}");
+        assert_eq!(outside_error(&tree, "function_declaration"), 2, "{sexp}");
+    }
+
+    /// A stray character does not make the parser give up on the rest of the file: the code after it is read as it is
+    /// written, and the error is the one character. The scanner once read everything up to the next template as one
+    /// token, so the classes after the stray character were not in the tree at all.
+    #[test]
+    fn a_stray_character_leaves_the_declarations_after_it_in_the_tree() {
+        for count in [3, 200] {
+            let classes: String = (0..count).map(|index| format!("class C{index} {{\n  val v = {index}\n}}\n")).collect();
+            for stray in ["$ ", "$", "$$", "$as\u{663}", "\u{301}", "#", "`"] {
+                let source = format!("class A {{\n  val x = 1\n}}\n{stray}\n{classes}");
+                let tree = parse_before_deadline(&source);
+                let sexp = tree.root_node().to_sexp();
+                assert!(tree.root_node().has_error(), "{stray:?} is not valid Kotlin");
+                assert_eq!(outside_error(&tree, "class_declaration"), count + 1, "{count} classes, {stray:?}: {sexp}");
+                assert_eq!(outside_error(&tree, "property_declaration"), count + 1, "{count} classes, {stray:?}: {sexp}");
+            }
+        }
+    }
+
+    /// A file that ends in the middle of a class body, after a newline or other whitespace, closes the class with a
+    /// missing `}`. Error recovery needs a `_semi` after the last member for that, and the scanner has one there.
+    #[test]
+    fn a_class_left_open_at_the_end_of_the_file_is_closed_by_a_missing_brace() {
+        // (the file up to its last member, the node kind that is left open, how many of that kind the file has)
+        let heads = [
+            ("class A {\n    class B(val a: Int)", "class_declaration", 2),
+            ("object O {\n    val x = 1", "object_declaration", 1),
+            ("@Suppress(\"unused\")\nclass A {\n    fun f() {\n    }", "class_declaration", 1),
+        ];
+        for tail in ["\n", "\n   ", "\r\n", "\r\n  ", "  ", "\n\n\n", "\n \t \n"] {
+            for (head, kind, count) in heads {
+                let source = format!("{head}{tail}");
+                let tree = parse_before_deadline(&source);
+                let sexp = tree.root_node().to_sexp();
+                assert_eq!(nodes_of_kind(&tree, "ERROR").len(), 0, "{source:?}: {sexp}");
+                assert_eq!(outside_error(&tree, kind), count, "{source:?}: {sexp}");
+                let (body, _) = nodes_of_kind(&tree, "class_body")[0];
+                let last = body.child(body.child_count() - 1).expect("a last child");
+                assert!(last.is_missing() && last.kind() == "}", "{source:?}: {sexp}");
+            }
+        }
+    }
 }

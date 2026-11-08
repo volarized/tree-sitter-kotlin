@@ -43,6 +43,7 @@ Each has a corpus test in `test/corpus` or a test in `bindings/rust/lib.rs`.
 - a template name may start with any letter, with `_`, or be a quoted name (`` $$`my name` ``) that closes on the line, in raw strings with one dollar too
 - identifiers, labels and template names written with CJK ideographs, Hangul syllables and the letters above U+10915 are read: the parser is regenerated with a tree-sitter-cli whose Unicode tables are complete, and a label (`name@`) takes the same letters as an identifier
 - a name that starts with a keyword and goes on with a letter or a decimal digit above ASCII at the start of a line (`in` and a CJK letter, `in` and an Arabic-Indic digit) is read the same on every platform and as the lexer reads it, not by the C library's `iswalpha`
+- error recovery does not read the rest of the file as raw-string text and one `_semi`: a stray `$` before names that end in a decimal digit above ASCII made a 225-byte file take 15 to 100 seconds (recovery inserted hundreds of thousands of missing names), and an error with no template or `"""` after it could leave every declaration after it out of the tree. A file that ends in the middle of a class body still closes it with a missing `}`
 
 ## Regenerating
 

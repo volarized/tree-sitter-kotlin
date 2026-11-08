@@ -571,6 +571,17 @@ static bool scan_multi_dollar_part(Scanner *scanner, TSLexer *lexer) {
     }
 }
 
+// In error recovery tree-sitter drops an empty external token that ends where the scan began. The `_semi` at the end
+// of the input is such a token when the scan skipped whitespace to reach it, so nothing could close the declaration a
+// file ends in the middle of (`class A {` and a newline) with a missing `}`. The raw string loop used to read that
+// whitespace into a non-empty `_semi`. A token that ends at the end of the input, after the whitespace it skipped, is
+// not empty to tree-sitter, so it is kept.
+static inline void keep_semi_at_end_of_input(TSLexer *lexer, const bool *valid_symbols) {
+    if (valid_symbols[ERROR_SENTINEL] && lexer->eof(lexer)) {
+        lexer->mark_end(lexer);
+    }
+}
+
 bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
     // During error recovery every symbol is valid; the multi-dollar tokens are left to a normal parse, because
     // reading them there would push and pop entries for tokens that may be thrown away.
@@ -580,7 +591,14 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
     }
     ((Scanner *)payload)->rest = 0;
 
-    if (valid_symbols[MULTILINE_STRING_CONTENT]) {
+    // The text of a raw string is read only where the grammar asks for it. In error recovery every symbol is valid, so
+    // the loop would start at each token that recovery tries and read up to the next template, `"""` or the end of the
+    // input, and at the end of the input fall through to `_semi` below with all of it read: one `_semi` for the rest
+    // of the file. Where the error is, such a `_semi` is not valid. After a missing name it is, and the zero-width
+    // `_semi` of the normal scan then leads back to the state it came from, so recovery inserted one missing name
+    // after another (a stray `$` made a 225-byte file take 15 to 100 seconds and a tree of hundreds of thousands of
+    // nodes). Where it was valid, it swallowed the rest of the file after the error without an error node.
+    if (valid_symbols[MULTILINE_STRING_CONTENT] && !valid_symbols[ERROR_SENTINEL]) {
         bool did_advance = false;
         lexer->result_symbol = MULTILINE_STRING_CONTENT;
         while (!lexer->eof(lexer)) {
@@ -635,6 +653,7 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
         bool saw_newline = false;
         for (;;) {
             if (lexer->eof(lexer)) {
+                keep_semi_at_end_of_input(lexer, valid_symbols);
                 return true;
             }
 
@@ -967,6 +986,7 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
                 return true;
 
             default:
+                keep_semi_at_end_of_input(lexer, valid_symbols);
                 return true;
         }
     }
