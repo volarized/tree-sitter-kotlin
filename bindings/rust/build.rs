@@ -1,22 +1,41 @@
-fn main() {
-    let src_dir = std::path::Path::new("src");
+use std::env;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
-    let mut c_config = cc::Build::new();
-    c_config
+use flate2::read::GzDecoder;
+
+const PARSER_BYTES: u64 = 29_199_164;
+
+fn main() -> io::Result<()> {
+    let source = Path::new("src");
+    let archive = source.join("parser.c.gz");
+    let scanner = source.join("scanner.c");
+    let header = source.join("tree_sitter/parser.h");
+    for path in [&archive, &scanner, &header] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
+    let output = env::var_os("OUT_DIR").expect("Cargo build output directory");
+    let parser = PathBuf::from(output).join("parser.c");
+    let mut input = GzDecoder::new(File::open(archive)?).take(PARSER_BYTES + 1);
+    if io::copy(&mut input, &mut File::create(&parser)?)? != PARSER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Kotlin parser size differs",
+        ));
+    }
+
+    let mut compiler = cc::Build::new();
+    compiler
         .std("c11")
-        .include(src_dir)
-        .flag_if_supported("-Wno-unused-parameter");
-
-    #[cfg(target_env = "msvc")]
-    c_config.flag("-utf-8");
-
-    let parser_path = src_dir.join("parser.c");
-    c_config.file(&parser_path);
-    println!("cargo:rerun-if-changed={}", parser_path.to_str().unwrap());
-
-    let scanner_path = src_dir.join("scanner.c");
-    c_config.file(&scanner_path);
-    println!("cargo:rerun-if-changed={}", scanner_path.to_str().unwrap());
-
-    c_config.compile("tree-sitter-kotlin");
+        .include(source)
+        .flag_if_supported("-Wno-unused-parameter")
+        .file(parser)
+        .file(scanner);
+    if env::var_os("CARGO_CFG_TARGET_ENV").is_some_and(|target| target == "msvc") {
+        compiler.flag("-utf-8");
+    }
+    compiler.compile("tree-sitter-kotlin");
+    Ok(())
 }
