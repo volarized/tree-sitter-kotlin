@@ -67,6 +67,7 @@ module.exports = grammar({
     [$.nullable_type],
     [$.non_nullable_type],
     [$.function_type],
+    [$.function_type, $.identifier],
     [$._receiver_type],
   ],
 
@@ -112,7 +113,7 @@ module.exports = grammar({
     $.statement,
   ],
 
-  word: $ => $.identifier,
+  word: $ => $._word_identifier,
 
   rules: {
     source_file: $ => seq(
@@ -226,7 +227,7 @@ module.exports = grammar({
 
     constructor_delegation_call: $ => seq(choice('this', 'super'), $.value_arguments),
 
-    type_parameters: $ => seq('<', commaSep1($.type_parameter), '>'),
+    type_parameters: $ => seq('<', commaSep1($.type_parameter), optional(','), '>'),
 
     type_parameter: $ => seq(
       optional($.type_parameter_modifiers),
@@ -598,6 +599,7 @@ module.exports = grammar({
 
     function_type: $ => seq(
       optional($.type_modifiers),
+      optional(seq($._context_keyword, '(', commaSep1($.type), optional(','), ')')),
       optional(seq($._receiver_type, '.')),
       $.function_type_parameters,
       '->',
@@ -1060,7 +1062,11 @@ module.exports = grammar({
 
     _identifier: $ => choice($.identifier, $._reserved_identifier),
 
-    identifier: _ => token(choice(
+    identifier: $ => choice($._word_identifier, $._context_keyword),
+
+    _context_keyword: _ => 'context',
+
+    _word_identifier: _ => token(choice(
       /[\p{L}_][\p{L}_\p{Nd}]*/u,
       /`[^\r\n`]+`/,
     )),
